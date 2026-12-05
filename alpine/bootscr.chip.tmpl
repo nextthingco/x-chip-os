@@ -1,13 +1,9 @@
-# CHIP NAND boot script (alpine flavor). Modeled on x-chip-os/headless's
-# flash-kernel-templated bootscr.chip, minus the DIP device-tree overlay
-# block: this kernel build has no DIP HDMI/VGA bridge drivers compiled in
-# (headless nand.cfg skips those), only the on-board composite TV output.
-# @@KERNEL_VERSION@@ replaced by build.sh at image-build time.
-# console=tty0 (composite/framebuffer) first so the kernel mirrors dmesg
-# there once sun4i DRM/fbcon is up; console=ttyS0 last stays the primary
-# /dev/console (serial login). audit=0: no auditd runs, so the kernel audit
-# subsystem would otherwise dump PAM/login/sudo records via printk straight
-# onto the console -- disable it.
+# DUPLICATE: Mostly the same as `config/includes.chroot_before_packages/etc/flash-kernel/bootscript/bootchr.chip` in the Debian flavours, but given the Alpine kernel includes rfkill, we set `rfkill.default_state=1` to prevent it setting aeroplane mode by default on every boot.
+# CHIP NAND boot script (flash-kernel template; see /etc/flash-kernel/db).
+# console=tty0 (composite/framebuffer)
+# @@KERNEL_VERSION@@ replaced by flash-kernel
+# audit=0: no auditd runs, so the kernel audit subsystem would otherwise dump
+# PAM/login/sudo records via printk straight onto the console -- disable it.
 # fw_devlink=permissive: the sun5i display backend's `interconnects` points at
 # the mbus node, which no kernel driver binds, so fw_devlink otherwise holds
 # sun4i-drm back until the deferred-probe timeout (~25 s). The unused-clock
@@ -17,19 +13,55 @@
 setenv bootargs 'console=tty0 console=ttyS0,115200 audit=0 ubi.mtd=4 root=ubi0:rootfs rootfstype=ubifs rw rootwait fw_devlink=permissive sun4i_tv.overscan_x=40 sun4i_tv.overscan_y=20 rfkill.default_state=1'
 
 # --- Composite overscan -----------------------------------------------------
-# sun4i_tv.overscan_x/_y (kernel/sun4i-tv-overscan.patch) leave that many
-# pixels black at each left/right and top/bottom edge of the composite
-# picture, so the edges a TV hides are border rather than console text.
-# 40x20 matches the old NTC image. Tune them here, or try values at the
-# u-boot prompt (`setenv bootargs ...; boot`) -- bootargs are read at bootz
-# time, so they do take effect from this script.
+# sun4i_tv.overscan_x/_y (x-chip-linux-deb's sun4i-tv-overscan.patch) leave
+# that many pixels black at each left/right and top/bottom edge of the
+# composite picture, so the edges a TV hides are border, not console text.
+# 40x20 matches the old NTC image. Composite only -- inert on the PocketCHIP
+# LCD and the HDMI/VGA DIPs. Bootargs are read at bootz, so values can be
+# tried at the u-boot prompt (`setenv bootargs ...; boot`).
 #
-# u-boot's OWN console mode (the video-mode env var) can't be set here: u-boot
-# reads it at video init, before this script runs, and our u-boot has no saved
-# environment (CONFIG_ENV_IS_NOWHERE), so it always falls back to its built-in
-# PAL/32x20 default. Changing that needs an x-chip-uboot change, not this file.
+# u-boot's own console mode (video-mode) can't be set here: u-boot reads it at
+# video init, before this script runs, and keeps no saved environment. Its
+# NTSC/40x20 default is compiled in by x-chip-uboot.
 
 ubifsload 0x42000000 /boot/vmlinuz-@@KERNEL_VERSION@@
 ubifsload 0x43000000 /boot/dtbs/@@KERNEL_VERSION@@/sun5i-r8-chip.dtb
+
+# --- DIP device-tree overlay auto-select (see project memory: dt-overlays-dip) -
+# DIPs carry a DS24xx 1-Wire ID EEPROM. Header: magic 'CHIP'(4) ver(1) VID(4 BE)
+# PID(2 BE) .... NextThing's VID is 0x009d011a; the 2-byte PID at offset 9 picks
+# the product -- this is the old `dip-<vid>-<pid>` naming (dip-9d011a-1 = PID 1 =
+# PocketCHIP). Read the header into RAM, verify the magic, match PID -> overlay,
+# `fdt apply` it onto the kernel dtb. Needs the w1-read-to-memory u-boot patch + a
+# `dtc -@` base dtb. Fails SAFE: a manual `setenv dipovl <path>` wins (auto-select
+# only runs when ${dipovl} is unset), and any miss boots the unmodified dtb.
+setenv dipdir /lib/firmware/nextthingco/chip/early
+if test -z "${dipovl}" && w1 read 0 0 0 0x80 0x45000000; then
+	if itest.l *0x45000000 == 0x50494843; then    # 'CHIP' magic (little-endian)
+		echo "DIP id header (magic/ver/VID@5/PID@9):"
+		md.b 0x45000000 0x10
+		# match the 2-byte PID at offset 9 (big-endian) -> overlay. add HDMI/VGA
+		# once their PID is read off the md.b dump above (bytes 9-10) per DIP.
+		if itest.b *0x45000009 == 0x00 && itest.b *0x4500000a == 0x01; then setenv dipovl ${dipdir}/x-chip-pocketchip.dtbo; fi  # PID 1
+		if itest.b *0x45000009 == 0x00 && itest.b *0x4500000a == 0x02; then setenv dipovl ${dipdir}/x-chip-dip-vga.dtbo;    fi  # PID 2
+		if itest.b *0x45000009 == 0x00 && itest.b *0x4500000a == 0x03; then setenv dipovl ${dipdir}/x-chip-dip-hdmi.dtbo;   fi  # PID 3
+		if test -n "${dipovl}"; then echo "DIP: selected ${dipovl}"; else echo "DIP: no overlay for this PID"; fi
+	else
+		echo "DIP: no CHIP header (no/foreign DIP)"
+	fi
+fi
+
+if test -n "${dipovl}"; then
+	echo "DIP: applying overlay ${dipovl}"
+	fdt addr 0x43000000
+	fdt resize 0x4000
+	if ubifsload 0x44000000 ${dipovl} && fdt apply 0x44000000; then
+		echo "DIP: overlay applied"
+	else
+		# a half-applied overlay could corrupt the dtb -- reload a pristine one
+		echo "DIP: overlay failed; booting base dtb"
+		ubifsload 0x43000000 /boot/dtbs/@@KERNEL_VERSION@@/sun5i-r8-chip.dtb
+	fi
+fi
 
 bootz 0x42000000 - 0x43000000
